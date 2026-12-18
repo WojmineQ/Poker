@@ -21,6 +21,23 @@ jobs:
           sudo apt-get install -y git zip unzip autoconf automake libtool pkg-config zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev libltdl-dev build-essential ccache
       - name: Instalacja Buildozer
         run: pip install --upgrade buildozer cython virtualenv
+      - name: Poprawka - pomijanie testowych wersji narzedzi Androida
+        run: |
+          python - <<'PY'
+          import importlib.util, pathlib
+          path = pathlib.Path(importlib.util.find_spec("buildozer.targets.android").origin)
+          src = path.read_text()
+          old = "            build_tools_versions.append(parse(version))\n"
+          new = ("            _v = parse(version)\n"
+                 "            if _v.is_prerelease:\n"
+                 "                continue\n"
+                 "            build_tools_versions.append(_v)\n")
+          if old not in src:
+              print("Poprawka niepotrzebna lub kod Buildozera sie zmienil - pomijam")
+          else:
+              path.write_text(src.replace(old, new, 1))
+              print("Poprawka zastosowana")
+          PY
       - name: Budowanie APK
         run: buildozer -v android debug
       - name: Wyslij APK
