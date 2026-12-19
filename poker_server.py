@@ -134,6 +134,18 @@ class Player:
         self.last_action = ""
 
 
+class Pending:
+    """Prośba o dołączenie do trwającej gry – czeka na zgodę hosta."""
+    def __init__(self, name, stack, returning):
+        self.id = secrets.token_hex(4)
+        self.token = secrets.token_hex(16)
+        self.name = name
+        self.stack = stack
+        self.returning = returning
+        self.status = "waiting"      # waiting / denied
+        self.last_seen = time.time()
+
+
 class Game:
     def __init__(self, chips, sb, bb, turn_time, blind_every):
         self.lock = threading.RLock()
@@ -158,6 +170,8 @@ class Game:
         self.result = None
         self.host_id = None
         self.urls = []
+        self.pending = []        # prośby o dołączenie (gdy gra trwa)
+        self.left_stacks = {}    # imię -> żetony gracza, który wyszedł w trakcie gry
 
     # ---- pomocnicze ----------------------------------------------------
     def bump(self):
@@ -192,27 +206,112 @@ class Game:
             self.host_id = cands[0].id if cands else None
 
     # ---- lobby ---------------------------------------------------------
+    def _pending_by_token(self, token):
+        for x in self.pending:
+            if x.token == token:
+                return x
+        return None
+
+    def _clean_name(self, name):
+        name = " ".join((name or "").split())[:16]
+        if not name:
+            raise GameError("Podaj imię")
+        return name
+
     def join(self, name, token=None):
+        """Zwraca (obiekt, czy_czeka_na_zgodę)."""
         with self.lock:
             if token:
                 p = self.by_token(token)
                 if p:
                     p.last_seen = time.time()
-                    return p
-            name = " ".join((name or "").split())[:16]
-            if not name:
-                raise GameError("Podaj imię")
-            if len([p for p in self.players if not p.left]) >= MAX_PLAYERS:
+                    return p, False
+                pj = self._pending_by_token(token)
+                if pj and pj.status == "waiting":
+                    pj.last_seen = time.time()
+                    return pj, True
+            name = self._clean_name(name)
+            active = [q for q in self.players if not q.left]
+            waiting = [x for x in self.pending if x.status == "waiting"]
+            if len(active) + len(waiting) >= MAX_PLAYERS:
                 raise GameError("Stół jest pełny")
+            taken = {q.name.lower() for q in active} | {x.name.lower() for x in waiting}
             base, k = name, 2
-            while any(q.name.lower() == name.lower() and not q.left for q in self.players):
+            while name.lower() in taken:
                 name = f"{base} {k}"
                 k += 1
-            p = Player(name, self.settings["chips"])
-            self.players.append(p)
-            self._reassign_host()
-            self.say(f"{p.name} dosiada się do stołu")
-            return p
+            if self.phase == "lobby":
+                p = Player(name, self.settings["chips"])
+                self.players.append(p)
+                self._reassign_host()
+                self.say(f"{p.name} dosiada się do stołu")
+                return p, False
+            # gra już trwa – potrzebna zgoda hosta
+            key = name.lower()
+            if any(q.left and q.in_hand and q.all_in and not q.folded and q.name.lower() == key
+                   and self.phase in STREETS for q in self.players):
+                raise GameError("Poczekaj do końca rozdania i spróbuj ponownie")
+            stack = self.left_stacks.get(key)
+            pj = Pending(name, stack if stack is not None else self.settings["chips"], stack is not None)
+            self.pending.append(pj)
+            self.say(f"{name} prosi o dołączenie do stołu")
+            return pj, True
+
+    def pending_state(self, token):
+        with self.lock:
+            pj = self._pending_by_token(token)
+            if not pj:
+                return None
+            pj.last_seen = time.time()
+            if pj.status == "denied":
+                return {"denied": True, "name": pj.name}
+            return {"pending": True, "name": pj.name, "stack": pj.stack, "returning": pj.returning}
+
+    def _seat(self, pj):
+        active = [q for q in self.players if not q.left]
+        if len(active) >= MAX_PLAYERS:
+            raise GameError("Stół jest pełny")
+        name, k = pj.name, 2
+        while any(q.name.lower() == name.lower() for q in active):
+            name = f"{pj.name} {k}"
+            k += 1
+        p = Player(name, pj.stack)
+        p.token = pj.token
+        self.players.append(p)
+        if pj in self.pending:
+            self.pending.remove(pj)
+        self.left_stacks.pop(pj.name.lower(), None)
+        self._reassign_host()
+        if pj.returning:
+            self.say(f"{p.name} wraca do gry z {p.chips} żetonami")
+        else:
+            self.say(f"{p.name} dołącza do gry ({p.chips} żetonów)")
+        return p
+
+    def approve(self, host, pid):
+        with self.lock:
+            self._need_host(host)
+            pj = next((x for x in self.pending if x.id == pid and x.status == "waiting"), None)
+            if not pj:
+                raise GameError("Ta prośba już nie istnieje")
+            self._seat(pj)
+
+    def deny(self, host, pid):
+        with self.lock:
+            self._need_host(host)
+            pj = next((x for x in self.pending if x.id == pid and x.status == "waiting"), None)
+            if not pj:
+                raise GameError("Ta prośba już nie istnieje")
+            pj.status = "denied"
+            pj.last_seen = time.time()
+            self.say(f"Host odrzucił prośbę: {pj.name}")
+
+    def cancel_join(self, token):
+        with self.lock:
+            pj = self._pending_by_token(token)
+            if pj:
+                self.pending.remove(pj)
+                self.bump()
 
     def set_settings(self, p, data):
         with self.lock:
@@ -245,6 +344,7 @@ class Game:
             if len([q for q in self.players if not q.left]) < 2:
                 raise GameError("Potrzeba co najmniej 2 graczy")
             s = self.settings
+            self.left_stacks.clear()
             self.sb, self.bb = s["sb"], s["bb"]
             self.hand_no = 0
             self.dealer_pos = -1
@@ -257,6 +357,14 @@ class Game:
         with self.lock:
             self._need_host(p)
             self.players = [q for q in self.players if not q.left]
+            self.left_stacks.clear()
+            for pj in [x for x in self.pending if x.status == "waiting"]:
+                pj.stack = self.settings["chips"]
+                pj.returning = False
+                try:
+                    self._seat(pj)
+                except GameError:
+                    pass
             for q in self.players:
                 q.reset_hand()
                 q.chips = self.settings["chips"]
@@ -279,8 +387,10 @@ class Game:
                 self.bump()
                 return
             p.left = True
+            if not (self.phase in STREETS and p.in_hand and p.all_in):
+                self.left_stacks[p.name.lower()] = p.chips
             self._reassign_host()
-            if self.phase in STREETS and p.in_hand and not p.folded:
+            if self.phase in STREETS and p.in_hand and not p.folded and not p.all_in:
                 was_turn = self.to_act is not None and self.players[self.to_act] is p
                 p.folded = True
                 p.last_action = "Pas"
@@ -311,8 +421,11 @@ class Game:
     # ---- rozdanie ------------------------------------------------------
     def _cleanup_left(self):
         kept, newpos = [], -1
+        active_names = {q.name.lower() for q in self.players if not q.left}
         for i, p in enumerate(self.players):
             if p.left:
+                if p.name.lower() not in active_names:
+                    self.left_stacks[p.name.lower()] = p.chips
                 continue
             kept.append(p)
             if i <= self.dealer_pos:
@@ -591,6 +704,10 @@ class Game:
     def tick(self):
         with self.lock:
             now = time.time()
+            stale = [x for x in self.pending if now - x.last_seen > 30]
+            for x in stale:
+                self.pending.remove(x)
+                self.bump()
             for p in self.players:
                 c = now - p.last_seen < 12
                 if c != p.conn:
@@ -668,6 +785,9 @@ class Game:
                 players=plist, log=self.log[-40:], settings=self.settings, urls=self.urls,
                 you=dict(id=viewer.id, name=viewer.name, host=viewer.id == self.host_id,
                          actions=actions),
+                pending=([dict(id=x.id, name=x.name, returning=x.returning, stack=x.stack)
+                          for x in self.pending if x.status == "waiting"]
+                         if viewer.id == self.host_id else []),
                 turn_left=(max(0, self.deadline - now) if self.deadline and self.phase in STREETS else None),
                 next_in=(max(0, self.next_hand_at - now)
                          if self.phase == "hand_over" and self.next_hand_at else None),
@@ -876,9 +996,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._proxy("GET")
         if u.path == "/api/state":
             q = parse_qs(u.query)
-            p = self.game.by_token((q.get("token") or [""])[0])
+            tok = (q.get("token") or [""])[0]
+            p = self.game.by_token(tok)
             if not p:
-                return self._send(200, {"error": "unknown"})
+                ps = self.game.pending_state(tok)
+                return self._send(200, ps if ps else {"error": "unknown"})
             try:
                 since = int((q.get("v") or ["0"])[0])
             except ValueError:
@@ -920,8 +1042,11 @@ class Handler(BaseHTTPRequestHandler):
         g = self.game
         try:
             if u.path == "/api/join":
-                p = g.join(data.get("name"), data.get("token"))
-                return self._send(200, {"token": p.token})
+                obj, pend = g.join(data.get("name"), data.get("token"))
+                return self._send(200, {"token": obj.token, "pending": pend})
+            if u.path == "/api/cancel_join":
+                g.cancel_join(data.get("token", ""))
+                return self._send(200, {"ok": True})
             p = g.by_token(data.get("token", ""))
             if not p:
                 return self._send(401, {"error": "Nieznany gracz – odśwież stronę"})
@@ -940,6 +1065,10 @@ class Handler(BaseHTTPRequestHandler):
                 g.new_game(p)
             elif u.path == "/api/next":
                 g.skip_wait(p)
+            elif u.path == "/api/approve":
+                g.approve(p, data.get("pid", ""))
+            elif u.path == "/api/deny":
+                g.deny(p, data.get("pid", ""))
             else:
                 return self._send(404, {"error": "not found"})
             self._send(200, {"ok": True})
@@ -1065,6 +1194,9 @@ button:disabled{opacity:.4}
 .log div{padding:1px 0}
 .timer{font-weight:800;color:var(--gold)}
 .timer.low{color:#ff6b6b}
+#modal{position:fixed;inset:0;background:#000b;z-index:20;display:flex;align-items:center;justify-content:center;padding:20px}
+#modal .mbox{background:#0b3a28;border:2px solid var(--gold);border-radius:14px;padding:18px;max-width:340px;width:100%;text-align:center}
+#modal .mbox div.t{margin-bottom:14px;font-size:16px}
 #toast{position:fixed;left:50%;top:14px;transform:translateX(-50%);background:#a83232;color:#fff;padding:10px 16px;
   border-radius:10px;z-index:9;font-size:14px;max-width:90%;box-shadow:0 4px 14px #0008}
 #offline{background:#a83232;text-align:center;font-size:12px;padding:4px}
@@ -1092,6 +1224,11 @@ label{font-size:12px;opacity:.8;display:block;margin:6px 0 3px}
       <div style="height:10px"></div>
       <button style="width:100%" onclick="setView('start')">← Wstecz</button>
     </div>
+    <div id="pWait" class="box" hidden>
+      <b>⏳ Czekasz na zgodę hosta…</b>
+      <div id="waitTxt" class="off" style="margin:8px 0 12px"></div>
+      <button style="width:100%" onclick="cancelJoin()">Anuluj</button>
+    </div>
     <div id="pName" class="box" hidden>
       <label>Twoje imię</label>
       <input type="text" id="nameIn" maxlength="16" placeholder="np. Kasia" autocomplete="off">
@@ -1105,16 +1242,22 @@ label{font-size:12px;opacity:.8;display:block;margin:6px 0 3px}
     <div id="main"></div>
   </div>
 </div>
+<div id="modal" hidden><div class="mbox"><div class="t" id="mtxt"></div><div class="row"><button id="mno">Nie</button><button class="danger" id="myes">Tak</button></div></div></div>
 <div id="toast" hidden></div>
 <script>
 let token = localStorage.getItem('poker_token') || '';
-let MODE = {mode:'none'}, view = null;
+let MODE = {mode:'none'}, view = null, PENDING = null, lastPend = 0;
 const isLocal = ['localhost','127.0.0.1'].includes(location.hostname);
 let S = null, ver = 0, turnEnd = 0, nextEnd = 0, wasMyTurn = false, busy = false;
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
+function ask(text, yes){
+  $('mtxt').textContent = text; $('modal').hidden = false;
+  $('myes').onclick = () => { $('modal').hidden = true; yes(); };
+  $('mno').onclick = () => { $('modal').hidden = true; };
+}
 function toast(msg){
   const t = $('toast'); t.textContent = msg; t.hidden = false;
   clearTimeout(toast.h); toast.h = setTimeout(() => t.hidden = true, 2800);
@@ -1136,6 +1279,15 @@ async function loadMode(){
 }
 function setView(v){ view = v; showJoin(); if(v === 'find') scan(); }
 function showJoin(){
+  if(PENDING){
+    $('pStart').hidden = true; $('pFind').hidden = true; $('pName').hidden = true; $('pWait').hidden = false;
+    $('jsub').textContent = 'Gra już trwa';
+    $('waitTxt').textContent = PENDING.returning
+      ? 'Host musi zatwierdzić Twój powrót. Wrócisz z ' + PENDING.stack + ' żetonami.'
+      : 'Host musi zatwierdzić Twoje dołączenie. Zagrasz od następnego rozdania' + (PENDING.stack ? ' z ' + PENDING.stack + ' żetonami.' : '.');
+    return;
+  }
+  $('pWait').hidden = true;
   if(view === null) view = (isLocal && MODE.mode === 'none') ? 'start' : 'name';
   $('pStart').hidden = view !== 'start';
   $('pFind').hidden = view !== 'find';
@@ -1161,6 +1313,10 @@ async function scan(){
       : '<span class="off">Nic nie znaleziono. Sprawdź, czy jesteś połączony z hotspotem hosta i czy host stworzył stół.</span>';
   }catch(e){ $('found').textContent = 'Błąd wyszukiwania'; }
 }
+async function cancelJoin(){
+  try{ await api('/api/cancel_join'); }catch(e){}
+  token = ''; localStorage.removeItem('poker_token'); PENDING = null; S = null; ver = 0; view = 'name'; render();
+}
 function connectAddr(){ const a = $('addrIn').value.trim(); if(a) connectTo(a); }
 async function connectTo(addr){
   try{
@@ -1175,7 +1331,9 @@ async function doJoin(){
   if(!name){ toast('Podaj imię'); return; }
   try{
     const j = await api('/api/join', {name, token:''});
-    token = j.token; localStorage.setItem('poker_token', token); ver = 0; await poll(true);
+    token = j.token; localStorage.setItem('poker_token', token); ver = 0;
+    PENDING = j.pending ? {pending:true, name, stack:'', returning:false} : null;
+    await poll(true);
   }catch(e){ toast(e.message); }
 }
 $('nameIn').addEventListener('keydown', e => { if(e.key === 'Enter') doJoin(); });
@@ -1185,14 +1343,23 @@ async function poll(force){
   busy = true;
   try{
     if(!token){ render(); return; }
-    const r = await fetch(`/api/state?token=${token}&v=${force ? 0 : ver}`);
+    const r = await fetch(`/api/state?token=${token}&v=${(force || !S) ? 0 : ver}`);
     const j = await r.json();
     $('offline').hidden = true;
+    if(j.denied){
+      token = ''; localStorage.removeItem('poker_token'); PENDING = null; S = null; ver = 0; view = 'name';
+      toast('Host odrzucił Twoją prośbę o dołączenie'); render(); return;
+    }
+    if(j.pending && !Array.isArray(j.pending)){ PENDING = j; S = null; render(); return; }
     if(j.error === 'unknown'){
-      token = ''; localStorage.removeItem('poker_token'); S = null; ver = 0; await loadMode(); view = null; render(); return;
+      token = ''; localStorage.removeItem('poker_token'); PENDING = null; S = null; ver = 0; await loadMode(); view = null; render(); return;
     }
     if(!j.same){
+      PENDING = null;
       S = j; ver = j.v;
+      const np = (j.pending || []).length;
+      if(np > lastPend && navigator.vibrate) navigator.vibrate([120,60,120]);
+      lastPend = np;
       turnEnd = j.turn_left != null ? Date.now() + j.turn_left*1000 : 0;
       nextEnd = j.next_in != null ? Date.now() + j.next_in*1000 : 0;
       const my = !!(j.you && j.you.actions);
@@ -1266,13 +1433,14 @@ function shareLink(){
   const url = location.origin;
   if(navigator.share){ navigator.share({title:"Poker Texas Hold'em", text:'Dołącz do stołu!', url}).catch(()=>{}); }
   else if(navigator.clipboard){ navigator.clipboard.writeText(url).then(() => toast('Skopiowano link')); }
-  else prompt('Skopiuj link:', url);
+  else toast('Skopiuj link: ' + url);
 }
 function saveSettings(){
   call('/api/settings', {chips:$('s_chips').value, sb:$('s_sb').value, bb:$('s_bb').value, blind_every:$('s_be').value});
 }
-function leave(){
-  if(!confirm('Na pewno wyjść ze stołu?')) return;
+function leave(){ ask('Na pewno wyjść ze stołu?', doLeave); }
+function newGame(){ ask('Zakończyć grę i wrócić do lobby? Wszyscy dostaną żetony od nowa.', () => call('/api/newgame')); }
+function doLeave(){
   api('/api/leave').catch(()=>{}).finally(async () => {
     token = ''; localStorage.removeItem('poker_token'); S = null; ver = 0;
     try{ await fetch('/api/disconnect', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}); }catch(e){}
@@ -1293,8 +1461,15 @@ function tileHtml(p){
     <div>${cards}</div><div class="st">${esc(st)}</div></div>`;
 }
 
+function pendingHtml(){
+  if(!S.you.host || !(S.pending || []).length) return '';
+  return S.pending.map(x => `<div class="res" style="border-color:#ff9a3d"><div>🔔 <b>${esc(x.name)}</b> chce dołączyć do gry</div>
+    <div class="off" style="margin:4px 0 8px">${x.returning ? 'Wraca z ' + x.stack + ' żetonami (tyle miał, gdy wychodził)' : 'Nowy gracz – dostanie ' + x.stack + ' żetonów'}.</div>
+    <div class="row"><button class="good" onclick="call('/api/approve',{pid:'${x.id}'})">✔ Przyjmij</button>
+    <button class="danger" onclick="call('/api/deny',{pid:'${x.id}'})">✖ Odrzuć</button></div></div>`).join('');
+}
 function tableHtml(me){
-  let h = '<div class="grid">' + S.players.filter(p => p.id !== S.you.id).map(tileHtml).join('') + '</div>';
+  let h = pendingHtml() + '<div class="grid">' + S.players.filter(p => p.id !== S.you.id).map(tileHtml).join('') + '</div>';
   const board = [];
   for(let i = 0; i < 5; i++) board.push(S.board[i] ? cardHtml(S.board[i]) : '<span class="card empty"></span>');
   h += `<div class="table"><div class="pot">Pula: ${S.pot}</div>${board.join('')}</div>`;
@@ -1344,7 +1519,7 @@ function tableHtml(me){
     </div>`;
   }
   h += `<div style="height:12px"></div><div class="log">${S.log.map(l => `<div>${esc(l)}</div>`).join('')}</div>`;
-  h += `<div class="row" style="margin-top:10px">${S.you.host ? `<button onclick="if(confirm('Zakończyć grę i wrócić do lobby?'))call('/api/newgame')">Nowa gra</button>` : ''}<button onclick="leave()">Wyjdź</button></div>`;
+  h += `<div class="row" style="margin-top:10px">${S.you.host ? `<button onclick="newGame()">Nowa gra</button>` : ''}<button onclick="leave()">Wyjdź</button></div>`;
   return h;
 }
 
