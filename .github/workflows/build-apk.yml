@@ -6,6 +6,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64-v8a, armeabi-v7a]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,10 +42,23 @@ jobs:
               path.write_text(src.replace(old, new, 1))
               print("Poprawka zastosowana")
           PY
+      - name: Ustaw architekture (${{ matrix.arch }})
+        run: |
+          sed -i "s/^android.archs = .*/android.archs = ${{ matrix.arch }}/" buildozer.spec
+          grep -n "android.archs" buildozer.spec
       - name: Budowanie APK
-        run: buildozer -v android debug
+        run: |
+          set -o pipefail
+          buildozer -v android debug 2>&1 | tee build.log
+      - name: KONIEC LOGU (tylko przy bledzie)
+        if: failure()
+        run: |
+          echo "===== OSTATNIE LINIJKI ====="
+          tail -n 60 build.log | cut -c1-300
+          echo "===== LINIJKI Z BLEDEM ====="
+          grep -n -i -E "error|failed|not found|No such" build.log | tail -n 25 | cut -c1-300
       - name: Wyslij APK
         uses: actions/upload-artifact@v4
         with:
-          name: poker-apk
+          name: poker-apk-${{ matrix.arch }}
           path: bin/*.apk
